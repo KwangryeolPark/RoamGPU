@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "roamgpu"
+version = "0.1.0"
+description = "Lightweight Slurm-like GPU job scheduler over SSH without shared storage or root access"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+roamgpu = "roamgpu.cli.main:main"
+gsubmit = "roamgpu.cli.gsubmit:main"
+gqueue = "roamgpu.cli.gqueue:main"
+gworkers = "roamgpu.cli.gworkers:main"
+glog = "roamgpu.cli.glog:main"
+gcancel = "roamgpu.cli.gcancel:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/roamgpu"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
