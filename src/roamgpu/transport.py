@@ -99,10 +99,10 @@ class SSHTransport:
         return self.host
 
     def _ssh_base_args(self) -> list[str]:
-        args = [
-            "ssh",
-            "-p",
-            str(self.port),
+        args = ["ssh"]
+        if self.worker.transport_type == TransportType.REVERSE_SSH or self.port != 22:
+            args.extend(["-p", str(self.port)])
+        args.extend([
             "-o",
             "BatchMode=yes",
             "-o",
@@ -119,7 +119,7 @@ class SSHTransport:
             f"ControlPath={self.control_path}",
             "-o",
             "ControlPersist=120",
-        ]
+        ])
         if self.worker.ssh_key_path:
             args.extend(["-i", os.path.expanduser(self.worker.ssh_key_path)])
         return args
