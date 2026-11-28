@@ -68,7 +68,7 @@ roamgpu worker add-ssh user@1.2.3.4 --port 2222 --key ~/.ssh/mykey.pem --name gp
    ```
 2. **On the remote worker**, ensure passwordless SSH works in both directions:
    - Remote worker's public key in controller's `~/.ssh/authorized_keys` (`ssh-copy-id user@controller`)
-   - Controller's public key in remote worker's `~/.ssh/authorized_keys` (note: some containers use custom `sshd` configs like `AuthorizedKeysFile /root/.ssh/authorized_keys.eail` and `PubkeyAuthentication yes`)
+   - Controller's public key in remote worker's `~/.ssh/authorized_keys` (note: some containers use custom `sshd` configs like `AuthorizedKeysFile /root/.ssh/authorized_keys.<custom>` and `PubkeyAuthentication yes`)
 3. **Copy & run** `scripts/roamgpu-bootstrap.sh` and `scripts/roamgpu-worker.sh` on the remote worker:
    ```bash
    scp user@controller:/path/to/RoamGPU/scripts/roamgpu-bootstrap.sh ~/
@@ -102,7 +102,7 @@ gsubmit --gpu 1 --sync . "python train.py --seed 42"
 gsubmit --gpu 2 --vram 40G --gpu-model H100 --sync . train.sh
 
 # Target a specific worker or label, and sync a dataset (skipped if already cached)
-gsubmit --worker kaist-1 --gpu 1 --sync . --dataset /data/imagenet:imagenet "python train.py"
+gsubmit --worker gpu1 --gpu 1 --sync . --dataset /data/imagenet:imagenet "python train.py"
 
 # Allow sharing an already-allocated GPU
 gsubmit --gpu 1 --share-gpu "python eval.py"

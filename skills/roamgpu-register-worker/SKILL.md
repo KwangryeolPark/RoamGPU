@@ -30,7 +30,7 @@ Ask the user which connection method applies to the new server:
        roamgpu worker add-ssh <alias> --workspace '~/roamgpu_workspace'
        ```
    - **For Reverse SSH**:
-     - Worker name (e.g., `kaist-1`) and controller's reachable IP/domain
+     - Worker name (e.g., `lab-gpu-1`) and controller's reachable IP/domain
      - Workspace path (default `'~/roamgpu_workspace'`)
      - Generate a token on the controller:
        ```bash
