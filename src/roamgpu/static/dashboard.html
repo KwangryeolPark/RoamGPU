@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RoamGPU Monitor</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155;
+      --text: #f8fafc; --muted: #94a3b8;
+      --green: #22c55e; --yellow: #eab308; --red: #ef4444; --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg); color: var(--text); padding: 24px;
+    }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+    h1 { margin: 0; font-size: 1.5rem; }
+    .muted { color: var(--muted); font-size: 0.875rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 24px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .stat-val { font-size: 1.8rem; font-weight: 700; margin-top: 6px; }
+    h2 { font-size: 1.1rem; margin: 24px 0 12px; }
+    .workers-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600;
+    }
+    .ONLINE, .COMPLETED { background: rgba(34,197,94,0.18); color: var(--green); }
+    .RUNNING, .SYNCING { background: rgba(56,189,248,0.18); color: var(--blue); }
+    .PENDING, .STALE, .DRAINING { background: rgba(234,179,8,0.18); color: var(--yellow); }
+    .OFFLINE, .FAILED, .LOST, .CANCELLED { background: rgba(239,68,68,0.18); color: var(--red); }
+    .gpu-slot {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 6px 10px; margin-top: 6px; border-radius: 6px; background: #0f172a; font-size: 0.82rem;
+    }
+    table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 10px; overflow: hidden; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 0.85rem; }
+    th { color: var(--muted); font-weight: 600; }
+    tr.clickable:hover { background: rgba(255,255,255,0.04); cursor: pointer; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; }
+    .modal {
+      display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.7);
+      align-items: center; justify-content: center; padding: 24px;
+    }
+    .modal.open { display: flex; }
+    .modal-body {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      width: min(900px, 100%); max-height: 85vh; display: flex; flex-direction: column; padding: 16px;
+    }
+    pre {
+      background: #020617; padding: 12px; border-radius: 6px; overflow: auto;
+      font-size: 0.8rem; max-height: 55vh; white-space: pre-wrap;
+    }
+    button {
+      background: var(--border); color: var(--text); border: none; padding: 6px 12px;
+      border-radius: 6px; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>RoamGPU Cluster Monitor</h1>
+      <div class="muted" id="last-updated">Loading...</div>
+    </div>
+    <button onclick="refreshAll()">Refresh</button>
+  </header>
+
+  <div class="grid">
+    <div class="card"><div class="muted">Workers Online</div><div class="stat-val" id="stat-workers">-</div></div>
+    <div class="card"><div class="muted">GPUs In Use</div><div class="stat-val" id="stat-gpus">-</div></div>
+    <div class="card"><div class="muted">Running Jobs</div><div class="stat-val" id="stat-running">-</div></div>
+    <div class="card"><div class="muted">Pending Jobs</div><div class="stat-val" id="stat-pending">-</div></div>
+  </div>
+
+  <h2>Workers &amp; GPUs</h2>
+  <div class="workers-grid" id="workers-container"></div>
+
+  <h2>Job Queue <span class="muted">(click a job to view logs)</span></h2>
+  <table>
+    <thead>
+      <tr><th>Job ID</th><th>Name</th><th>State</th><th>Worker</th><th>GPUs</th><th>Command</th></tr>
+    </thead>
+    <tbody id="jobs-body"></tbody>
+  </table>
+
+  <div class="modal" id="log-modal" onclick="if(event.target===this) closeModal()">
+    <div class="modal-body">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <strong id="modal-title">Job Logs</strong>
+        <button onclick="closeModal()">Close</button>
+      </div>
+      <div class="muted">stdout</div>
+      <pre id="modal-stdout"></pre>
+      <div class="muted">stderr</div>
+      <pre id="modal-stderr"></pre>
+    </div>
+  </div>
+
+  <script>
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    }
+    async function refreshAll() {
+      const [ov, workers, jobs] = await Promise.all([
+        fetch('/api/overview').then(r => r.json()),
+        fetch('/api/workers').then(r => r.json()),
+        fetch('/api/jobs').then(r => r.json()),
+      ]);
+      document.getElementById('stat-workers').textContent = `${ov.workers_online} / ${ov.workers_total}`;
+      document.getElementById('stat-gpus').textContent = `${ov.gpus_used} / ${ov.gpus_total}`;
+      document.getElementById('stat-running').textContent = ov.jobs_running;
+      document.getElementById('stat-pending').textContent = ov.jobs_pending;
+      document.getElementById('last-updated').textContent = `Updated: ${new Date().toLocaleTimeString()}`;
+
+      document.getElementById('workers-container').innerHTML = workers.map(w => `
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>${esc(w.name)}</strong>
+            <span class="badge ${esc(w.status)}">${esc(w.status)}</span>
+          </div>
+          <div class="muted" style="margin-top:4px;">
+            ${esc(w.transport_type)} | ${w.cpu_count} CPU | ${Math.round(w.ram_total_mb/1024)}G RAM
+          </div>
+          <div class="muted">workspace: <code>${esc(w.workspace_path || '-')}</code></div>
+          ${w.gpus.map(g => `
+            <div class="gpu-slot">
+              <span>GPU ${g.index}: ${esc(g.model)} (${Math.round(g.vram_total_mb/1024)}G)</span>
+              <span>${g.allocated_job_id ? `<code>${esc(g.allocated_job_id)}</code>` : (g.shared_job_ids.length ? `shared(${g.shared_job_ids.length})` : '<span style="color:var(--green)">FREE</span>')}</span>
+            </div>
+          `).join('')}
+        </div>
+      `).join('') || '<div class="muted">No workers registered.</div>';
+
+      document.getElementById('jobs-body').innerHTML = jobs.map(j => `
+        <tr class="clickable" onclick="openLog('${esc(j.job_id)}')">
+          <td><code>${esc(j.job_id)}</code></td>
+          <td>${esc(j.name)}</td>
+          <td><span class="badge ${esc(j.status)}">${esc(j.status)}</span></td>
+          <td>${esc(j.worker_name)}</td>
+          <td>${j.allocated_gpus.length ? j.allocated_gpus.join(',') : '-'}</td>
+          <td><code>${esc(j.command.slice(0, 70))}</code></td>
+        </tr>
+      `).join('') || '<tr><td colspan="6" class="muted">No jobs submitted.</td></tr>';
+    }
+
+    async function openLog(jobId) {
+      const data = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/log`).then(r => r.json());
+      document.getElementById('modal-title').textContent = `Job ${jobId} (${data.status || ''})`;
+      document.getElementById('modal-stdout').textContent = data.stdout || '(empty)';
+      document.getElementById('modal-stderr').textContent = data.stderr || data.error_message || '(empty)';
+      document.getElementById('log-modal').classList.add('open');
+    }
+    function closeModal() { document.getElementById('log-modal').classList.remove('open'); }
+    refreshAll();
+    setInterval(refreshAll, 3000);
+  </script>
+</body>
+</html>
