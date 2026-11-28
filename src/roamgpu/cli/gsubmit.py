@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         req_labels=args.label,
         preferred_worker=args.worker,
         share_gpu=args.share_gpu,
-        workdir=args.workdir or cfg.workspace,
+        workdir=args.workdir,
         sync_src=args.sync,
         dataset_spec=args.dataset,
     )
