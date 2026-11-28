@@ -38,7 +38,7 @@ SSH_USER=$(whoami)
 
 echo "[roamgpu] Registering worker_id=$WORKER_ID with $CONTROLLER..."
 REG_JSON=$(ssh -p "$CTRL_PORT" -o StrictHostKeyChecking=accept-new "$CONTROLLER" \
-    "roamgpu worker register --token '$TOKEN' --worker-id '$WORKER_ID' --ssh-user '$SSH_USER'")
+    "export PATH=\"\$HOME/.local/bin:\$PATH\"; roamgpu worker register --token '$TOKEN' --worker-id '$WORKER_ID' --ssh-user '$SSH_USER'")
 
 TUNNEL_PORT=$(printf '%s' "$REG_JSON" | sed -n 's/.*"tunnel_port":[[:space:]]*\([0-9]*\).*/\1/p')
 if [ -z "$TUNNEL_PORT" ]; then
