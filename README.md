@@ -135,3 +135,18 @@ When started with `roamgpu ctrl start --web-port 8080` (or standalone `roamgpu u
 ```bash
 uv run pytest -v
 ```
+
+---
+
+## Agent Skills (Codex, Claude, Gemini / Antigravity)
+
+RoamGPU includes two agent skills under `skills/`:
+- `roamgpu` — run GPU jobs, inspect logs, and write automation/sweep scripts
+- `roamgpu-register-worker` — interactively register Direct SSH, Reverse SSH, or local GPU workers
+
+Install/symlink both skills into `~/.gemini/skills`, `~/.claude/skills`, and `~/.codex/skills` with one command:
+
+```bash
+bash scripts/install-skills.sh
+```
+
