@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS worker_gpus (
     model TEXT NOT NULL DEFAULT '',
     vram_total_mb INTEGER NOT NULL DEFAULT 0,
     vram_free_mb INTEGER NOT NULL DEFAULT 0,
+    vram_used_mb INTEGER,
+    utilization_percent INTEGER,
     allocated_job_id TEXT,
     shared_job_ids_json TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (worker_id, gpu_index),
@@ -129,6 +131,13 @@ class Database:
     def _init_schema(self) -> None:
         with self.transaction() as conn:
             conn.executescript(SCHEMA_SQL)
+            telemetry_columns = {"vram_used_mb", "utilization_percent"}
+            existing = {row["name"] for row in conn.execute("PRAGMA table_info(worker_gpus)")}
+            if telemetry_columns - existing:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = {row["name"] for row in conn.execute("PRAGMA table_info(worker_gpus)")}
+                for column in sorted(telemetry_columns - existing):
+                    conn.execute(f"ALTER TABLE worker_gpus ADD COLUMN {column} INTEGER")
 
     # --- Workers ---
 
@@ -203,8 +212,9 @@ class Database:
                     """
                     INSERT INTO worker_gpus (
                         worker_id, gpu_index, gpu_uuid, model,
-                        vram_total_mb, vram_free_mb, allocated_job_id, shared_job_ids_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        vram_total_mb, vram_free_mb, vram_used_mb, utilization_percent,
+                        allocated_job_id, shared_job_ids_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         worker_id,
@@ -213,6 +223,8 @@ class Database:
                         g.model,
                         g.vram_total_mb,
                         g.vram_free_mb,
+                        g.vram_used_mb,
+                        g.utilization_percent,
                         alloc_id,
                         shared_json,
                     ),
@@ -231,6 +243,8 @@ class Database:
                 model=gr["model"],
                 vram_total_mb=gr["vram_total_mb"],
                 vram_free_mb=gr["vram_free_mb"],
+                vram_used_mb=gr["vram_used_mb"],
+                utilization_percent=gr["utilization_percent"],
                 allocated_job_id=gr["allocated_job_id"],
                 shared_job_ids=json.loads(gr["shared_job_ids_json"]),
             )
@@ -422,16 +436,32 @@ class Database:
         worker_id: str,
         gpu_indices: list[int],
         share_gpu: bool,
-    ) -> None:
+    ) -> bool:
         """Atomically mark GPUs allocated and transition job to SYNCING."""
         with self.transaction() as conn:
+            updated = conn.execute(
+                """
+                UPDATE jobs
+                SET status=?, worker_id=?, allocated_gpus_json=?, started_at=?
+                WHERE job_id=? AND status=?
+                """,
+                (
+                    JobStatus.SYNCING.value, worker_id, json.dumps(gpu_indices), time.time(),
+                    job_id, JobStatus.PENDING.value,
+                ),
+            )
+            if not updated.rowcount:
+                return False
             for idx in gpu_indices:
                 if share_gpu:
                     row = conn.execute(
                         "SELECT shared_job_ids_json FROM worker_gpus WHERE worker_id=? AND gpu_index=?",
                         (worker_id, idx),
                     ).fetchone()
-                    shared = json.loads(row["shared_job_ids_json"]) if row else []
+                    if row is None:
+                        conn.rollback()
+                        return False
+                    shared = json.loads(row["shared_job_ids_json"])
                     if job_id not in shared:
                         shared.append(job_id)
                     conn.execute(
@@ -439,18 +469,17 @@ class Database:
                         (json.dumps(shared), worker_id, idx),
                     )
                 else:
-                    conn.execute(
-                        "UPDATE worker_gpus SET allocated_job_id=? WHERE worker_id=? AND gpu_index=?",
+                    allocated = conn.execute(
+                        """
+                        UPDATE worker_gpus SET allocated_job_id=?
+                        WHERE worker_id=? AND gpu_index=? AND allocated_job_id IS NULL
+                        """,
                         (job_id, worker_id, idx),
                     )
-            conn.execute(
-                """
-                UPDATE jobs
-                SET status=?, worker_id=?, allocated_gpus_json=?, started_at=?
-                WHERE job_id=?
-                """,
-                (JobStatus.SYNCING.value, worker_id, json.dumps(gpu_indices), time.time(), job_id),
-            )
+                    if not allocated.rowcount:
+                        conn.rollback()
+                        return False
+            return True
 
     def release_job_gpus(self, job_id: str) -> None:
         """Release any exclusive or shared GPU locks held by job_id."""
@@ -478,7 +507,9 @@ class Database:
         remote_job_dir: str | None = None,
         exit_code: int | None = None,
         error_message: str | None = None,
-    ) -> None:
+        *,
+        expected_status: JobStatus | None = None,
+    ) -> bool:
         with self.transaction() as conn:
             sets = ["status=?"]
             params: list[object] = [status.value]
@@ -498,9 +529,14 @@ class Database:
                 sets.append("finished_at=?")
                 params.append(time.time())
             params.append(job_id)
-            conn.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE job_id=?", params)
-        if status.is_terminal:
+            where = "job_id=?"
+            if expected_status is not None:
+                where += " AND status=?"
+                params.append(expected_status.value)
+            updated = conn.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE {where}", params).rowcount
+        if updated and status.is_terminal:
             self.release_job_gpus(job_id)
+        return bool(updated)
 
     # --- Registration Tokens ---
 

@@ -49,6 +49,8 @@ def probe_worker(db: Database, worker: Worker, home: Path | None = None) -> bool
             model=g.get("model", "Unknown"),
             vram_total_mb=int(g.get("vram_total_mb", 0)),
             vram_free_mb=int(g.get("vram_free_mb", 0)),
+            vram_used_mb=g.get("vram_used_mb"),
+            utilization_percent=g.get("utilization_percent"),
         )
         for g in data.get("gpus", [])
     ]

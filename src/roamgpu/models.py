@@ -59,6 +59,8 @@ class WorkerGPU:
     vram_free_mb: int = 0
     allocated_job_id: str | None = None
     shared_job_ids: list[str] = field(default_factory=list)
+    vram_used_mb: int | None = None
+    utilization_percent: int | None = None
 
 
 @dataclass

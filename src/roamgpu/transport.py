@@ -12,6 +12,8 @@ from typing import Protocol
 from roamgpu.config import get_roamgpu_home
 from roamgpu.models import TransportType, Worker
 
+RSYNC_TIMEOUT_SECONDS = 60 * 60
+
 
 @dataclass
 class ExecResult:
@@ -49,7 +51,7 @@ class LocalTransport:
     def ensure_dir(self, remote_path: str) -> ExecResult:
         expanded = os.path.expanduser(remote_path)
         Path(expanded).mkdir(parents=True, exist_ok=True)
-        return ExecResult(0, expanded, "")
+        return ExecResult(0, str(Path(expanded).resolve()), "")
 
     def rsync_push(self, local_dir: str, remote_dir: str, excludes: list[str] | None = None) -> ExecResult:
         src = str(Path(local_dir).expanduser().resolve()) + "/"
@@ -59,7 +61,7 @@ class LocalTransport:
         for ex in excludes or []:
             cmd.extend(["--exclude", ex])
         cmd.extend([src, dst])
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=RSYNC_TIMEOUT_SECONDS)
         return ExecResult(proc.returncode, proc.stdout, proc.stderr)
 
     def rsync_pull(self, remote_path: str, local_path: str) -> ExecResult:
@@ -67,7 +69,7 @@ class LocalTransport:
         dst = str(Path(local_path).expanduser())
         Path(dst).parent.mkdir(parents=True, exist_ok=True)
         cmd = ["rsync", "-az", src, dst]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=RSYNC_TIMEOUT_SECONDS)
         return ExecResult(proc.returncode, proc.stdout, proc.stderr)
 
 
@@ -143,7 +145,7 @@ class SSHTransport:
             expr = '"$HOME"'
         else:
             expr = shlex.quote(remote_path)
-        return self.exec(f"mkdir -p {expr} && echo {expr}", timeout=20)
+        return self.exec(f"mkdir -p -- {expr} && cd -- {expr} && pwd -P", timeout=20)
 
     def rsync_push(self, local_dir: str, remote_dir: str, excludes: list[str] | None = None) -> ExecResult:
         self.ensure_dir(remote_dir)
@@ -153,13 +155,13 @@ class SSHTransport:
         for ex in excludes or []:
             cmd.extend(["--exclude", ex])
         cmd.extend([src, dst])
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=RSYNC_TIMEOUT_SECONDS)
         return ExecResult(proc.returncode, proc.stdout, proc.stderr)
 
     def rsync_pull(self, remote_path: str, local_path: str) -> ExecResult:
         Path(local_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
         cmd = ["rsync", "-az", "-e", self.ssh_cmd_string(), f"{self.target}:{remote_path}", local_path]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=RSYNC_TIMEOUT_SECONDS)
         return ExecResult(proc.returncode, proc.stdout, proc.stderr)
 
 

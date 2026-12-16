@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
-from roamgpu.models import Job, TransportType, Worker, WorkerGPU, WorkerStatus
+import time
+from pathlib import Path
+from threading import Event
+
+from roamgpu import scheduler
+from roamgpu.config import RoamConfig
+from roamgpu.db import Database
+from roamgpu.models import Job, JobStatus, TransportType, Worker, WorkerGPU, WorkerStatus
 from roamgpu.scheduler import select_worker_for_job
+from roamgpu.transport import ExecResult
 
 
 def _make_worker(
@@ -78,3 +86,69 @@ def test_label_and_model_filtering() -> None:
     match = select_worker_for_job([w1, w2], job)
     assert match is not None
     assert match[0].worker_id == "w2"
+
+
+def test_dispatch_overlaps_only_independent_transfers(tmp_path: Path, monkeypatch) -> None:
+    db = Database(tmp_path / "controller.db")
+    first_worker = _make_worker("w1", "node1", [(0, "A100", 80000, None), (1, "A100", 80000, None)])
+    second_worker = _make_worker("w2", "node2", [(0, "A100", 80000, None)])
+    for worker in (first_worker, second_worker):
+        db.upsert_worker(worker)
+        db.sync_worker_gpus(worker.worker_id, worker.gpus)
+
+    class FakeTransport:
+        def ensure_dir(self, path):
+            return ExecResult(0, path.replace("~/", "/root/"), "")
+
+        def exec(self, command, timeout):
+            return ExecResult(0, "123", "")
+
+    entered = {name: Event() for name in ("first", "same", "other_folder", "other_worker", "cancelled")}
+    release_first_copy = Event()
+
+    def fake_sync(transport, source, destination):
+        entered[source].set()
+        if source == "first":
+            assert release_first_copy.wait(timeout=10)
+
+    monkeypatch.setattr(scheduler, "get_transport", lambda *args, **kwargs: FakeTransport())
+    monkeypatch.setattr(scheduler, "sync_code", fake_sync)
+    jobs = [
+        ("first", "node1", "~/shared", 1),
+        ("same", "node1", "/root/shared", 0),
+        ("other_folder", "node1", "/root/other", 1),
+        ("other_worker", "node2", "/root/shared", 1),
+        ("cancelled", "node1", "/root/shared", 0),
+    ]
+    for sequence, (job_id, worker, path, gpus) in enumerate(jobs, start=1):
+        db.create_job(Job(
+            job_id=job_id,
+            name=job_id,
+            command="true",
+            preferred_worker=worker,
+            workdir=path,
+            req_gpus=gpus,
+            sync_src=job_id,
+            created_at=sequence,
+        ))
+
+    dispatcher = scheduler.JobDispatcher(db, RoamConfig(), home=tmp_path)
+    try:
+        assert scheduler.schedule_pending_jobs(db, dispatcher) == len(jobs)
+        deadline = time.monotonic() + 5
+        while not all(entered[name].is_set() for name in ("first", "other_folder", "other_worker")):
+            assert time.monotonic() < deadline
+            dispatcher.advance()
+            time.sleep(0.01)
+        assert db.get_job("first").allocated_gpus == [0]
+        assert db.get_job("other_folder").allocated_gpus == [1]
+        assert db.get_job("same").status == JobStatus.SYNCING
+        assert not entered["same"].is_set()
+        assert db.update_job_state("cancelled", JobStatus.CANCELLED)
+    finally:
+        release_first_copy.set()
+        dispatcher.close()
+    assert entered["same"].is_set()
+    assert not entered["cancelled"].is_set()
+    assert db.get_job("cancelled").status == JobStatus.CANCELLED
+    assert all(db.get_job(job_id).status == JobStatus.RUNNING for job_id, *_ in jobs[:-1])

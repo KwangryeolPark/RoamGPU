@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from roamgpu.config import get_roamgpu_home
+from roamgpu.config import RoamConfig, get_roamgpu_home, load_config
 from roamgpu.db import Database
 from roamgpu.models import JobStatus, WorkerStatus
 from roamgpu.transport import get_transport
@@ -19,7 +19,8 @@ from roamgpu.transport import get_transport
 DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
 
 
-def build_overview_payload(db: Database) -> dict[str, Any]:
+def build_overview_payload(db: Database, *, stale_timeout: int = RoamConfig().stale_timeout_sec) -> dict[str, Any]:
+    now = time.time()
     workers = db.list_workers()
     jobs = db.list_jobs(include_terminal=True)
     online_workers = sum(1 for w in workers if w.status == WorkerStatus.ONLINE)
@@ -30,14 +31,26 @@ def build_overview_payload(db: Database) -> dict[str, Any]:
         for g in w.gpus
         if g.allocated_job_id is not None or len(g.shared_job_ids) > 0
     )
+    measured_gpus = [
+        g for w in workers
+        if w.status in {WorkerStatus.ONLINE, WorkerStatus.DRAINING} and now - w.last_heartbeat <= stale_timeout
+        for g in w.gpus
+    ]
+    gpu_utilization = [g.utilization_percent for g in measured_gpus if g.utilization_percent is not None]
+    gpu_memory = [g for g in measured_gpus if g.vram_used_mb is not None and g.vram_total_mb > 0]
     running_jobs = sum(1 for j in jobs if j.status == JobStatus.RUNNING)
     pending_jobs = sum(1 for j in jobs if j.status == JobStatus.PENDING)
     return {
-        "timestamp": time.time(),
+        "timestamp": now,
         "workers_online": online_workers,
         "workers_total": len(workers),
         "gpus_total": total_gpus,
         "gpus_used": used_gpus,
+        "gpu_utilization_percent": sum(gpu_utilization) / len(gpu_utilization) if gpu_utilization else None,
+        "gpu_utilization_samples": len(gpu_utilization),
+        "gpu_vram_used_mb": sum(g.vram_used_mb or 0 for g in gpu_memory),
+        "gpu_vram_total_mb": sum(g.vram_total_mb for g in gpu_memory),
+        "gpu_vram_samples": len(gpu_memory),
         "jobs_running": running_jobs,
         "jobs_pending": pending_jobs,
     }
@@ -67,6 +80,8 @@ def build_workers_payload(db: Database) -> list[dict[str, Any]]:
                         "model": g.model,
                         "vram_total_mb": g.vram_total_mb,
                         "vram_free_mb": g.vram_free_mb,
+                        "vram_used_mb": g.vram_used_mb,
+                        "utilization_percent": g.utilization_percent,
                         "allocated_job_id": g.allocated_job_id,
                         "shared_job_ids": g.shared_job_ids,
                     }
@@ -90,6 +105,7 @@ def build_jobs_payload(db: Database) -> list[dict[str, Any]]:
             "worker_name": workers_map.get(j.worker_id or "", "-"),
             "allocated_gpus": j.allocated_gpus,
             "req_gpus": j.req_gpus,
+            "preferred_worker": workers_map.get(j.preferred_worker, j.preferred_worker) or "auto",
             "workdir": j.workdir,
             "exit_code": j.exit_code,
             "error_message": j.error_message,
@@ -133,6 +149,8 @@ def fetch_job_log_payload(db: Database, job_id: str, home: Path) -> dict[str, An
 def make_handler(db_path: Path, home: Path) -> type[BaseHTTPRequestHandler]:
     """Create a request handler bound to the given DB and home paths."""
 
+    stale_timeout = load_config(home).stale_timeout_sec
+
     class RoamHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return  # Keep daemon logs quiet
@@ -161,7 +179,7 @@ def make_handler(db_path: Path, home: Path) -> type[BaseHTTPRequestHandler]:
                 self._send_html(DASHBOARD_HTML_PATH.read_text(encoding="utf-8"))
                 return
             if path == "/api/overview":
-                self._send_json(build_overview_payload(db))
+                self._send_json(build_overview_payload(db, stale_timeout=stale_timeout))
                 return
             if path == "/api/workers":
                 self._send_json(build_workers_payload(db))

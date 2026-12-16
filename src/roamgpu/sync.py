@@ -9,6 +9,7 @@ from pathlib import Path
 
 from roamgpu.transport import Transport
 
+DATASET_ROOT = "~/.roamgpu/datasets"
 DEFAULT_EXCLUDES = [".git", ".venv", "__pycache__", "*.pyc", ".roamgpu", ".pytest_cache"]
 
 
@@ -66,18 +67,19 @@ def compute_dataset_fingerprint(dataset_path: Path) -> tuple[str, int, int]:
     return hasher.hexdigest()[:24], file_count, total_bytes
 
 
-def sync_dataset(transport: Transport, dataset_spec: str) -> str:
-    """Sync a dataset (<local_path>:<remote_name>) only if fingerprint differs on worker."""
-    if ":" in dataset_spec:
-        local_raw, remote_name = dataset_spec.split(":", 1)
-    else:
-        local_raw = dataset_spec
-        remote_name = Path(local_raw).expanduser().resolve().name
-
+def dataset_destination(dataset_spec: str) -> tuple[Path, str]:
+    """Return the local dataset and its configured remote directory."""
+    local_raw, separator, name = dataset_spec.partition(":")
     local_path = Path(local_raw).expanduser().resolve()
+    return local_path, f"{DATASET_ROOT}/{name if separator else local_path.name}"
+
+
+def sync_dataset(transport: Transport, dataset_spec: str, *, resolved_dir: str | None = None) -> str:
+    """Sync a dataset (<local_path>:<remote_name>) only if fingerprint differs on worker."""
+    local_path, remote_dir = dataset_destination(dataset_spec)
+    target = resolved_dir or ensure_remote_workspace(transport, remote_dir)
     fingerprint, file_count, total_bytes = compute_dataset_fingerprint(local_path)
-    remote_dir = f"~/.roamgpu/datasets/{remote_name}"
-    manifest_path = f"{remote_dir}/.roamgpu_manifest.json"
+    manifest_path = shlex.quote(f"{target}/.roamgpu_manifest.json")
 
     check_res = transport.exec(f"cat {manifest_path} 2>/dev/null || true", timeout=15)
     if check_res.returncode == 0 and check_res.stdout.strip():
@@ -88,14 +90,13 @@ def sync_dataset(transport: Transport, dataset_spec: str) -> str:
         except json.JSONDecodeError:
             pass
 
-    transport.ensure_dir(remote_dir)
-    res = transport.rsync_push(str(local_path), remote_dir)
+    res = transport.rsync_push(str(local_path), target)
     if res.returncode != 0:
         raise RuntimeError(f"Dataset rsync failed: {res.stderr.strip()}")
 
     manifest_json = json.dumps(
         {
-            "name": remote_name,
+            "name": remote_dir.removeprefix(f"{DATASET_ROOT}/"),
             "fingerprint": fingerprint,
             "file_count": file_count,
             "total_bytes": total_bytes,

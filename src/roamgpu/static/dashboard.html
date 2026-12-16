@@ -31,9 +31,10 @@
     .PENDING, .STALE, .DRAINING { background: rgba(234,179,8,0.18); color: var(--yellow); }
     .OFFLINE, .FAILED, .LOST, .CANCELLED { background: rgba(239,68,68,0.18); color: var(--red); }
     .gpu-slot {
-      display: flex; justify-content: space-between; align-items: center;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
       padding: 6px 10px; margin-top: 6px; border-radius: 6px; background: #0f172a; font-size: 0.82rem;
     }
+    .gpu-metrics { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 3px; font-size: 0.78rem; }
     table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 10px; overflow: hidden; }
     th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 0.85rem; }
     th { color: var(--muted); font-weight: 600; }
@@ -69,7 +70,17 @@
 
   <div class="grid">
     <div class="card"><div class="muted">Workers Online</div><div class="stat-val" id="stat-workers">-</div></div>
-    <div class="card"><div class="muted">GPUs In Use</div><div class="stat-val" id="stat-gpus">-</div></div>
+    <div class="card"><div class="muted">GPUs Allocated</div><div class="stat-val" id="stat-gpus">-</div></div>
+    <div class="card">
+      <div class="muted">GPU Utilization</div>
+      <div class="stat-val" id="stat-gpu-utilization">-</div>
+      <div class="muted" id="stat-gpu-utilization-detail"></div>
+    </div>
+    <div class="card">
+      <div class="muted">VRAM Used</div>
+      <div class="stat-val" id="stat-vram-used">-</div>
+      <div class="muted" id="stat-vram-detail"></div>
+    </div>
     <div class="card"><div class="muted">Running Jobs</div><div class="stat-val" id="stat-running">-</div></div>
     <div class="card"><div class="muted">Pending Jobs</div><div class="stat-val" id="stat-pending">-</div></div>
   </div>
@@ -80,7 +91,7 @@
   <h2>Job Queue <span class="muted">(click a job to view logs)</span></h2>
   <table>
     <thead>
-      <tr><th>Job ID</th><th>Name</th><th>State</th><th>Worker</th><th>GPUs</th><th>Command</th></tr>
+      <tr><th>Job ID</th><th>Name</th><th>State</th><th>Required Resources</th><th>Worker</th><th>GPUs</th><th>Command</th></tr>
     </thead>
     <tbody id="jobs-body"></tbody>
   </table>
@@ -102,6 +113,25 @@
     function esc(s) {
       return String(s ?? "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
     }
+    function renderGpu(gpu, hasTelemetry) {
+      const utilization = hasTelemetry && Number.isFinite(gpu.utilization_percent) ? `${gpu.utilization_percent}%` : '—';
+      const total = gpu.vram_total_mb;
+      const used = gpu.vram_used_mb;
+      const capacity = `${(total / 1024).toFixed(1)} GiB`;
+      const vram = hasTelemetry && Number.isFinite(used) && total > 0
+        ? `${(used / 1024).toFixed(1)} / ${capacity} (${(100 * used / total).toFixed(1)}%)`
+        : `— / ${capacity}`;
+      const allocation = gpu.allocated_job_id ? `<code>${esc(gpu.allocated_job_id)}</code>`
+        : gpu.shared_job_ids.length ? `shared(${gpu.shared_job_ids.length})` : '<span style="color:var(--green)">FREE</span>';
+      return `
+        <div class="gpu-slot">
+          <div>
+            <div>GPU ${gpu.index}: ${esc(gpu.model)}</div>
+            <div class="gpu-metrics muted"><span>Utilization ${utilization}</span><span>VRAM ${vram}</span></div>
+          </div>
+          <span>${allocation}</span>
+        </div>`;
+    }
     async function refreshAll() {
       const [ov, workers, jobs] = await Promise.all([
         fetch('/api/overview').then(r => r.json()),
@@ -110,6 +140,16 @@
       ]);
       document.getElementById('stat-workers').textContent = `${ov.workers_online} / ${ov.workers_total}`;
       document.getElementById('stat-gpus').textContent = `${ov.gpus_used} / ${ov.gpus_total}`;
+      const utilization = ov.gpu_utilization_percent;
+      document.getElementById('stat-gpu-utilization').textContent = utilization == null ? '—' : `${utilization.toFixed(1)}%`;
+      document.getElementById('stat-gpu-utilization-detail').textContent = utilization == null
+        ? 'No recent samples' : `Average across ${ov.gpu_utilization_samples} GPUs`;
+      const vramTotal = ov.gpu_vram_total_mb;
+      document.getElementById('stat-vram-used').textContent = vramTotal
+        ? `${(100 * ov.gpu_vram_used_mb / vramTotal).toFixed(1)}%` : '—';
+      document.getElementById('stat-vram-detail').textContent = vramTotal
+        ? `${(ov.gpu_vram_used_mb / 1024).toFixed(1)} / ${(vramTotal / 1024).toFixed(1)} GiB across ${ov.gpu_vram_samples} GPUs`
+        : 'No recent samples';
       document.getElementById('stat-running').textContent = ov.jobs_running;
       document.getElementById('stat-pending').textContent = ov.jobs_pending;
       document.getElementById('last-updated').textContent = `Updated: ${new Date().toLocaleTimeString()}`;
@@ -124,12 +164,7 @@
             ${esc(w.transport_type)} | ${w.cpu_count} CPU | ${Math.round(w.ram_total_mb/1024)}G RAM
           </div>
           <div class="muted">workspace: <code>${esc(w.workspace_path || '-')}</code></div>
-          ${w.gpus.map(g => `
-            <div class="gpu-slot">
-              <span>GPU ${g.index}: ${esc(g.model)} (${Math.round(g.vram_total_mb/1024)}G)</span>
-              <span>${g.allocated_job_id ? `<code>${esc(g.allocated_job_id)}</code>` : (g.shared_job_ids.length ? `shared(${g.shared_job_ids.length})` : '<span style="color:var(--green)">FREE</span>')}</span>
-            </div>
-          `).join('')}
+          ${w.gpus.map(g => renderGpu(g, w.status === 'ONLINE' || w.status === 'DRAINING')).join('')}
         </div>
       `).join('') || '<div class="muted">No workers registered.</div>';
 
@@ -138,11 +173,12 @@
           <td><code>${esc(j.job_id)}</code></td>
           <td>${esc(j.name)}</td>
           <td><span class="badge ${esc(j.status)}">${esc(j.status)}</span></td>
+          <td>${esc(j.preferred_worker === 'auto' ? 'Any worker' : j.preferred_worker)} · ${j.req_gpus} ${j.req_gpus === 1 ? 'GPU' : 'GPUs'}</td>
           <td>${esc(j.worker_name)}</td>
           <td>${j.allocated_gpus.length ? j.allocated_gpus.join(',') : '-'}</td>
           <td><code>${esc(j.command.slice(0, 70))}</code></td>
         </tr>
-      `).join('') || '<tr><td colspan="6" class="muted">No jobs submitted.</td></tr>';
+      `).join('') || '<tr><td colspan="7" class="muted">No jobs submitted.</td></tr>';
     }
 
     async function openLog(jobId) {

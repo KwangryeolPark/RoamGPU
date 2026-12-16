@@ -14,15 +14,16 @@ fi
 
 GPU_JSON="[]"
 if command -v nvidia-smi >/dev/null 2>&1; then
-    RAW_GPUS=$(nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null || true)
+    RAW_GPUS=$(nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,memory.used,utilization.gpu --format=csv,noheader,nounits 2>/dev/null || true)
     if [ -n "$RAW_GPUS" ]; then
         GPU_JSON=$(printf '%s\n' "$RAW_GPUS" | awk -F', *' '
         BEGIN { printf "[" }
+        function metric(value) { return value ~ /^[0-9]+$/ ? value + 0 : "null" }
         NF >= 5 {
             if (count > 0) printf ","
             gsub(/"/, "\\\"", $2)
             gsub(/"/, "\\\"", $3)
-            printf "{\"index\":%d,\"uuid\":\"%s\",\"model\":\"%s\",\"vram_total_mb\":%d,\"vram_free_mb\":%d}", $1, $2, $3, $4, $5
+            printf "{\"index\":%d,\"uuid\":\"%s\",\"model\":\"%s\",\"vram_total_mb\":%d,\"vram_free_mb\":%d,\"vram_used_mb\":%s,\"utilization_percent\":%s}", $1, $2, $3, $4, $5, metric($6), metric($7)
             count++
         }
         END { printf "]" }')

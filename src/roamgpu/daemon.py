@@ -13,7 +13,7 @@ from pathlib import Path
 from roamgpu.config import ensure_runtime_dirs, get_roamgpu_home, load_config
 from roamgpu.db import Database
 from roamgpu.monitor import check_worker_health, poll_running_jobs
-from roamgpu.scheduler import schedule_pending_jobs
+from roamgpu.scheduler import JobDispatcher, schedule_pending_jobs
 
 logger = logging.getLogger("roamgpu.daemon")
 
@@ -23,7 +23,11 @@ def run_once(db: Database, home: Path | None = None) -> None:
     cfg = load_config(home)
     check_worker_health(db, cfg, home=home)
     poll_running_jobs(db, home=home)
-    schedule_pending_jobs(db, cfg, home=home)
+    dispatcher = JobDispatcher(db, cfg, home=home)
+    try:
+        schedule_pending_jobs(db, dispatcher)
+    finally:
+        dispatcher.close()
 
 
 def run_daemon(
@@ -61,6 +65,7 @@ def run_daemon(
         start_web_server_thread(db_path=base / "controller.db", home=base, host=host, port=web_port)
         logger.info("Web UI listening on http://%s:%d", host, web_port)
 
+    dispatcher = JobDispatcher(db, cfg, home=base)
     last_monitor = 0.0
     logger.info("RoamGPU controller started (home=%s)", base)
     try:
@@ -71,11 +76,13 @@ def run_daemon(
                     check_worker_health(db, cfg, home=base)
                     poll_running_jobs(db, home=base)
                     last_monitor = now
-                schedule_pending_jobs(db, cfg, home=base)
+                if not stop_event.is_set():
+                    schedule_pending_jobs(db, dispatcher)
             except Exception:
                 logger.exception("Error in controller loop")
             stop_event.wait(cfg.scheduler_interval_sec)
     finally:
+        dispatcher.close()
         if pid_file.exists():
             pid_file.unlink()
         logger.info("RoamGPU controller stopped.")
