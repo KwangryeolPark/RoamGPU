@@ -27,8 +27,10 @@ USER_CMD=$(decode_b64 "$CMD_B64")
 RUNNER="$JOB_DIR_EXP/run.sh"
 cat > "$RUNNER" <<EOF
 #!/usr/bin/env bash
+# Keep the recorder outside the shell running the worker setup and job.
+(
 set -o pipefail
-cd $(printf '%q' "$WORKDIR_EXP")
+cd $(printf '%q' "$WORKDIR_EXP") || exit
 EOF
 
 if [ -n "$CUDA_DEVS" ]; then
@@ -40,8 +42,9 @@ fi
 
 cat >> "$RUNNER" <<EOF
 $USER_CMD
+)
 RC=\$?
-echo "\$RC" > $(printf '%q' "$JOB_DIR_EXP/exit_code.tmp")
+printf '%s\\n' "\$RC" > $(printf '%q' "$JOB_DIR_EXP/exit_code.tmp") &&
 mv $(printf '%q' "$JOB_DIR_EXP/exit_code.tmp") $(printf '%q' "$JOB_DIR_EXP/exit_code")
 exit \$RC
 EOF

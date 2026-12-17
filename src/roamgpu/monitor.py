@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import time
 from pathlib import Path
 
@@ -68,13 +69,40 @@ def poll_running_jobs(db: Database, home: Path | None = None) -> None:
 
         transport = get_transport(worker, home=home)
         remote_dir = job.remote_job_dir or f"~/.roamgpu/jobs/{job.job_id}"
-        check_cmd = (
-            f"if [ -f {remote_dir}/exit_code ]; then "
-            f"echo DONE:$(cat {remote_dir}/exit_code); "
-            f"elif [ -f {remote_dir}/pid ] && kill -0 $(cat {remote_dir}/pid) 2>/dev/null; then "
-            f"echo ALIVE; "
-            f"else echo GONE; fi"
+        directory = (
+            '"$HOME"/' + shlex.quote(remote_dir[2:])
+            if remote_dir.startswith("~/")
+            else shlex.quote(remote_dir)
         )
+        check_cmd = f"""
+job_dir={directory}
+read_exit_code() {{
+    local code
+    code=$(cat -- "$job_dir/exit_code") || return 1
+    printf 'DONE:%s\\n' "$code"
+}}
+if [ -f "$job_dir/exit_code" ]; then
+    read_exit_code
+    exit $?
+fi
+pid={job.remote_pid or 0}
+if [ -r "$job_dir/pid" ]; then
+    pid=$(cat -- "$job_dir/pid") || exit 1
+fi
+case "$pid" in
+    ''|0|*[!0-9]*) exit 1 ;;
+esac
+processes=$(LC_ALL=C ps -e -o pgid= -o stat=) || exit 1
+group_status=$(awk -v pgid="$pid" '
+    $1 == pgid && $2 !~ /^[ZX]/ {{ alive = 1 }}
+    END {{ print alive ? "ALIVE" : "GONE" }}
+' <<< "$processes") || exit 1
+if [ "$group_status" = GONE ] && [ -f "$job_dir/exit_code" ]; then
+    read_exit_code
+else
+    printf '%s\\n' "$group_status"
+fi
+"""
         res = transport.exec(check_cmd, timeout=15)
         if res.returncode != 0:
             continue
@@ -87,11 +115,14 @@ def poll_running_jobs(db: Database, home: Path | None = None) -> None:
                 rc = 1
             pull_job_logs(worker, job, home=home)
             final_status = JobStatus.COMPLETED if rc == 0 else JobStatus.FAILED
-            db.update_job_state(job.job_id, final_status, exit_code=rc)
+            db.update_job_state(
+                job.job_id, final_status, exit_code=rc, expected_status=JobStatus.RUNNING,
+            )
         elif status_line == "GONE":
             pull_job_logs(worker, job, home=home)
             db.update_job_state(
                 job.job_id,
                 JobStatus.FAILED,
-                error_message="Remote process disappeared without exit_code.",
+                error_message="Remote process group has no live processes and did not record an exit code.",
+                expected_status=JobStatus.RUNNING,
             )
