@@ -38,7 +38,7 @@ def build_overview_payload(db: Database, *, stale_timeout: int = RoamConfig().st
     ]
     gpu_utilization = [g.utilization_percent for g in measured_gpus if g.utilization_percent is not None]
     gpu_memory = [g for g in measured_gpus if g.vram_used_mb is not None and g.vram_total_mb > 0]
-    running_jobs = sum(1 for j in jobs if j.status == JobStatus.RUNNING)
+    running_jobs = sum(1 for j in jobs if j.status in {JobStatus.RUNNING, JobStatus.CANCELLING})
     pending_jobs = sum(1 for j in jobs if j.status == JobStatus.PENDING)
     return {
         "timestamp": now,

@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     error_message TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0,
     started_at REAL,
-    finished_at REAL
+    finished_at REAL,
+    cancel_force INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tokens (
@@ -133,11 +134,15 @@ class Database:
             conn.executescript(SCHEMA_SQL)
             telemetry_columns = {"vram_used_mb", "utilization_percent"}
             existing = {row["name"] for row in conn.execute("PRAGMA table_info(worker_gpus)")}
-            if telemetry_columns - existing:
+            job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+            if telemetry_columns - existing or "cancel_force" not in job_columns:
                 conn.execute("BEGIN IMMEDIATE")
                 existing = {row["name"] for row in conn.execute("PRAGMA table_info(worker_gpus)")}
                 for column in sorted(telemetry_columns - existing):
                     conn.execute(f"ALTER TABLE worker_gpus ADD COLUMN {column} INTEGER")
+                job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+                if "cancel_force" not in job_columns:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN cancel_force INTEGER NOT NULL DEFAULT 0")
 
     # --- Workers ---
 
@@ -342,8 +347,8 @@ class Database:
                     req_gpu_model, req_cpu, req_ram_mb, req_labels_json,
                     preferred_worker, share_gpu, workdir, sync_src, dataset_spec,
                     worker_id, allocated_gpus_json, remote_pid, remote_job_dir,
-                    exit_code, error_message, created_at, started_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    exit_code, error_message, created_at, started_at, finished_at, cancel_force
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job.job_id,
@@ -370,6 +375,7 @@ class Database:
                     created,
                     job.started_at,
                     job.finished_at,
+                    int(job.cancel_force),
                 ),
             )
 
@@ -399,6 +405,7 @@ class Database:
             created_at=r["created_at"],
             started_at=r["started_at"],
             finished_at=r["finished_at"],
+            cancel_force=bool(r["cancel_force"]),
         )
 
     def get_job(self, job_id: str) -> Job | None:
@@ -416,7 +423,7 @@ class Database:
             clauses: list[str] = []
             params: list[object] = []
             if not include_terminal:
-                clauses.append("status IN ('PENDING', 'SYNCING', 'RUNNING')")
+                clauses.append("status IN ('PENDING', 'SYNCING', 'RUNNING', 'CANCELLING')")
             if worker_id:
                 clauses.append("worker_id=?")
                 params.append(worker_id)
@@ -472,7 +479,7 @@ class Database:
                     allocated = conn.execute(
                         """
                         UPDATE worker_gpus SET allocated_job_id=?
-                        WHERE worker_id=? AND gpu_index=? AND allocated_job_id IS NULL
+                        WHERE worker_id=? AND gpu_index=? AND allocated_job_id IS NULL AND shared_job_ids_json='[]'
                         """,
                         (job_id, worker_id, idx),
                     )
@@ -484,20 +491,53 @@ class Database:
     def release_job_gpus(self, job_id: str) -> None:
         """Release any exclusive or shared GPU locks held by job_id."""
         with self.transaction() as conn:
+            self._release_job_gpus(conn, job_id)
+
+    @staticmethod
+    def _release_job_gpus(conn: sqlite3.Connection, job_id: str) -> None:
+        conn.execute(
+            "UPDATE worker_gpus SET allocated_job_id=NULL WHERE allocated_job_id=?",
+            (job_id,),
+        )
+        rows = conn.execute(
+            "SELECT worker_id, gpu_index, shared_job_ids_json FROM worker_gpus WHERE shared_job_ids_json LIKE ?",
+            (f"%{job_id}%",),
+        ).fetchall()
+        for r in rows:
+            shared = [jid for jid in json.loads(r["shared_job_ids_json"]) if jid != job_id]
             conn.execute(
-                "UPDATE worker_gpus SET allocated_job_id=NULL WHERE allocated_job_id=?",
-                (job_id,),
+                "UPDATE worker_gpus SET shared_job_ids_json=? WHERE worker_id=? AND gpu_index=?",
+                (json.dumps(shared), r["worker_id"], r["gpu_index"]),
             )
-            rows = conn.execute(
-                "SELECT worker_id, gpu_index, shared_job_ids_json FROM worker_gpus WHERE shared_job_ids_json LIKE ?",
-                (f"%{job_id}%",),
-            ).fetchall()
-            for r in rows:
-                shared = [jid for jid in json.loads(r["shared_job_ids_json"]) if jid != job_id]
+
+    def begin_job_launch(self, job_id: str, remote_dir: str) -> bool:
+        """Record launch intent before making a request that can outlive the controller."""
+        with self.transaction() as conn:
+            return bool(conn.execute(
+                "UPDATE jobs SET remote_job_dir=? WHERE job_id=? AND status='SYNCING' AND remote_job_dir=''",
+                (remote_dir, job_id),
+            ).rowcount)
+
+    def request_job_cancel(self, job_id: str, *, force: bool = False) -> JobStatus:
+        """Cancel jobs that cannot launch, or retain their reservation until reaped."""
+        with self.transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            status = JobStatus(row["status"])
+            if status == JobStatus.PENDING:
                 conn.execute(
-                    "UPDATE worker_gpus SET shared_job_ids_json=? WHERE worker_id=? AND gpu_index=?",
-                    (json.dumps(shared), r["worker_id"], r["gpu_index"]),
+                    "UPDATE jobs SET status='CANCELLED', finished_at=?, error_message=? WHERE job_id=?",
+                    (time.time(), "Cancelled by user", job_id),
                 )
+                self._release_job_gpus(conn, job_id)
+                return JobStatus.CANCELLED
+            if status in {JobStatus.RUNNING, JobStatus.SYNCING, JobStatus.CANCELLING}:
+                conn.execute(
+                    "UPDATE jobs SET status='CANCELLING', cancel_force=max(cancel_force, ?) WHERE job_id=?",
+                    (int(force), job_id),
+                )
+                return JobStatus.CANCELLING
+            return status
 
     def update_job_state(
         self,
@@ -534,9 +574,9 @@ class Database:
                 where += " AND status=?"
                 params.append(expected_status.value)
             updated = conn.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE {where}", params).rowcount
-        if updated and status.is_terminal:
-            self.release_job_gpus(job_id)
-        return bool(updated)
+            if updated and status.is_terminal:
+                self._release_job_gpus(conn, job_id)
+            return bool(updated)
 
     # --- Registration Tokens ---
 

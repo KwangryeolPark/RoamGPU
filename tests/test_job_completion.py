@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import signal
 import subprocess
@@ -10,11 +11,12 @@ from pathlib import Path
 
 import pytest
 
+from roamgpu.cli import gcancel
 from roamgpu.config import RoamConfig
 from roamgpu.db import Database
 from roamgpu.models import Job, JobStatus, TransportType, Worker, WorkerGPU, WorkerStatus
-from roamgpu.monitor import poll_running_jobs
-from roamgpu.scheduler import JobDispatcher, schedule_pending_jobs
+from roamgpu.monitor import check_worker_health, poll_running_jobs, recover_interrupted_dispatches
+from roamgpu.scheduler import RUN_JOB_SCRIPT_PATH, JobDispatcher, schedule_pending_jobs
 
 
 def local_queue(tmp_path, monkeypatch):
@@ -126,3 +128,117 @@ def test_monitor_keeps_gpu_until_last_live_group_member_exits(tmp_path, monkeypa
         except ProcessLookupError:
             pass
         leader.wait(timeout=5)
+
+
+def test_term_ignoring_job_holds_gpu_until_force_cancelled(tmp_path, monkeypatch):
+    db = local_queue(tmp_path, monkeypatch)
+    monkeypatch.setenv("ROAMGPU_HOME", str(tmp_path))
+    db.create_job(Job("first", "first", "trap '' TERM; touch ready; sleep 30", req_gpus=1))
+    db.create_job(Job("next", "next", 'echo "$CUDA_VISIBLE_DEVICES"', req_gpus=1))
+    assert schedule(db, tmp_path) == 1
+    remote_pid = db.get_job("first").remote_pid
+    try:
+        deadline = time.monotonic() + 5
+        while not (tmp_path / "work" / "ready").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (tmp_path / "work" / "ready").exists()
+        assert gcancel.main(["first"]) == 0
+        poll_running_jobs(db, home=tmp_path)
+        assert db.get_job("first").status == JobStatus.CANCELLING
+        assert db.list_workers()[0].gpus[0].allocated_job_id == "first"
+        assert schedule(db, tmp_path) == 0
+
+        with monkeypatch.context() as inaccessible:
+            inaccessible.setattr("roamgpu.cli.gcancel.poll_job", lambda *args, **kwargs: None)
+            assert gcancel.main(["first", "--force"]) == 0
+        assert db.get_job("first").cancel_force
+        assert until_terminal(db, tmp_path, "first").status == JobStatus.CANCELLED
+        assert_next_job_reuses_gpu(db, tmp_path)
+    finally:
+        try:
+            os.killpg(remote_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@pytest.mark.parametrize("condition", ["offline", "draining"])
+def test_offline_reservation_survives_and_draining_jobs_finish(tmp_path, monkeypatch, condition):
+    db = local_queue(tmp_path, monkeypatch)
+    db.create_job(Job("first", "first", "true", req_gpus=1))
+    db.create_job(Job("next", "next", 'echo "$CUDA_VISIBLE_DEVICES"', req_gpus=1))
+    assert schedule(db, tmp_path) == 1
+    if condition == "offline":
+        with monkeypatch.context() as offline:
+            offline.setattr("roamgpu.monitor.probe_worker", lambda *args, **kwargs: False)
+            check_worker_health(db, RoamConfig(), home=tmp_path)
+            assert db.get_worker("w1").status == WorkerStatus.OFFLINE
+            poll_running_jobs(db, home=tmp_path)
+            assert db.get_job("first").status == JobStatus.RUNNING
+            assert db.get_worker("w1").gpus[0].allocated_job_id == "first"
+        db.update_worker_status("w1", WorkerStatus.ONLINE)
+    else:
+        db.update_worker_status("w1", WorkerStatus.DRAINING)
+
+    assert until_terminal(db, tmp_path, "first").status == JobStatus.COMPLETED
+    db.update_worker_status("w1", WorkerStatus.ONLINE)
+    assert_next_job_reuses_gpu(db, tmp_path)
+
+
+@pytest.mark.parametrize("started", [False, True], ids=["lost-before-launch", "lost-after-launch"])
+def test_interrupted_dispatch_is_sealed_or_adopted(tmp_path, monkeypatch, started):
+    db = local_queue(tmp_path, monkeypatch)
+    db.create_job(Job("first", "first", "true", req_gpus=1))
+    db.create_job(Job("next", "next", 'echo "$CUDA_VISIBLE_DEVICES"', req_gpus=1))
+    assert db.assign_job_to_worker("first", "w1", [0], False)
+    remote_dir = "~/.roamgpu/jobs/first"
+    if started:
+        assert db.begin_job_launch("first", remote_dir)
+    command = [
+        "bash", str(RUN_JOB_SCRIPT_PATH), remote_dir, str(tmp_path / "work"), "0", "",
+        base64.b64encode(b"true").decode("ascii"),
+    ]
+    if started:
+        remote_pid = int(subprocess.check_output(command, text=True))
+
+    recover_interrupted_dispatches(db, {"first"}, home=tmp_path)
+    assert db.get_job("first").status == JobStatus.SYNCING
+    db = Database(tmp_path / "controller.db")
+    recover_interrupted_dispatches(db, set(), home=tmp_path)
+    if started:
+        assert db.get_job("first").remote_pid == remote_pid
+        assert until_terminal(db, tmp_path, "first").status == JobStatus.COMPLETED
+    else:
+        assert db.get_job("first").status == JobStatus.FAILED
+        assert subprocess.run(command, check=False).returncode != 0
+        assert not (Path.home() / ".roamgpu/jobs/first/pid").exists()
+    assert_next_job_reuses_gpu(db, tmp_path)
+
+
+def test_terminal_state_rolls_back_if_gpu_release_fails(tmp_path, monkeypatch):
+    db = local_queue(tmp_path, monkeypatch)
+    db.create_job(Job("first", "first", "true", req_gpus=1))
+    assert db.assign_job_to_worker("first", "w1", [0], False)
+    assert db.update_job_state("first", JobStatus.RUNNING)
+
+    def fail_release(*args):
+        raise RuntimeError("injected release failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(db, "_release_job_gpus", fail_release)
+        with pytest.raises(RuntimeError, match="injected release"):
+            db.update_job_state("first", JobStatus.COMPLETED)
+    assert db.get_job("first").status == JobStatus.RUNNING
+    assert db.get_worker("w1").gpus[0].allocated_job_id == "first"
+    assert db.update_job_state("first", JobStatus.COMPLETED)
+    assert db.get_worker("w1").gpus[0].allocated_job_id is None
+
+
+def test_exclusive_job_cannot_take_shared_gpu(tmp_path, monkeypatch):
+    db = local_queue(tmp_path, monkeypatch)
+    db.create_job(Job("first", "first", "true", req_gpus=1, share_gpu=True))
+    db.create_job(Job("next", "next", 'echo "$CUDA_VISIBLE_DEVICES"', req_gpus=1))
+    assert db.assign_job_to_worker("first", "w1", [0], True)
+    assert schedule(db, tmp_path) == 0
+    assert not db.assign_job_to_worker("next", "w1", [0], False)
+    assert db.update_job_state("first", JobStatus.COMPLETED)
+    assert_next_job_reuses_gpu(db, tmp_path)

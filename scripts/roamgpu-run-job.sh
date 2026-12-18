@@ -13,6 +13,15 @@ eval JOB_DIR_EXP="$JOB_DIR"
 eval WORKDIR_EXP="$WORKDIR"
 
 mkdir -p "$JOB_DIR_EXP" "$WORKDIR_EXP"
+exec 9>"$JOB_DIR_EXP/launch.lock"
+flock -x 9
+if [ -e "$JOB_DIR_EXP/launch.closed" ]; then
+    exit 1
+fi
+if [ -s "$JOB_DIR_EXP/pid" ]; then
+    cat "$JOB_DIR_EXP/pid"
+    exit 0
+fi
 
 decode_b64() {
     if [ -z "$1" ]; then
@@ -27,6 +36,16 @@ USER_CMD=$(decode_b64 "$CMD_B64")
 RUNNER="$JOB_DIR_EXP/run.sh"
 cat > "$RUNNER" <<EOF
 #!/usr/bin/env bash
+set -e
+exec 9>$(printf '%q' "$JOB_DIR_EXP/launch.lock")
+flock -x 9
+if [ -e $(printf '%q' "$JOB_DIR_EXP/launch.closed") ] || [ -s $(printf '%q' "$JOB_DIR_EXP/pid") ]; then
+    exit 1
+fi
+printf '%s\\n' "\$\$" > $(printf '%q' "$JOB_DIR_EXP/pid.tmp")
+mv -- $(printf '%q' "$JOB_DIR_EXP/pid.tmp") $(printf '%q' "$JOB_DIR_EXP/pid")
+exec 9>&-
+set +e
 # Keep the recorder outside the shell running the worker setup and job.
 (
 set -o pipefail
@@ -51,7 +70,16 @@ EOF
 
 chmod +x "$RUNNER"
 
-setsid bash "$RUNNER" > "$JOB_DIR_EXP/stdout.log" 2> "$JOB_DIR_EXP/stderr.log" < /dev/null &
-PID=$!
-echo "$PID" > "$JOB_DIR_EXP/pid"
-echo "$PID"
+exec 9>&-
+setsid bash "$RUNNER" >> "$JOB_DIR_EXP/stdout.log" 2>> "$JOB_DIR_EXP/stderr.log" < /dev/null &
+for ((attempt = 0; attempt < 100; attempt++)); do
+    if [ -s "$JOB_DIR_EXP/pid" ]; then
+        cat "$JOB_DIR_EXP/pid"
+        exit 0
+    fi
+    if [ -e "$JOB_DIR_EXP/launch.closed" ]; then
+        exit 1
+    fi
+    sleep 0.05
+done
+exit 1

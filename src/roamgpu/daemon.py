@@ -12,7 +12,7 @@ from pathlib import Path
 
 from roamgpu.config import ensure_runtime_dirs, get_roamgpu_home, load_config
 from roamgpu.db import Database
-from roamgpu.monitor import check_worker_health, poll_running_jobs
+from roamgpu.monitor import check_worker_health, poll_running_jobs, recover_interrupted_dispatches
 from roamgpu.scheduler import JobDispatcher, schedule_pending_jobs
 
 logger = logging.getLogger("roamgpu.daemon")
@@ -74,6 +74,7 @@ def run_daemon(
             try:
                 if now - last_monitor >= cfg.monitor_interval_sec:
                     check_worker_health(db, cfg, home=base)
+                    recover_interrupted_dispatches(db, dispatcher.dispatching_job_ids(), home=base)
                     poll_running_jobs(db, home=base)
                     last_monitor = now
                 if not stop_event.is_set():

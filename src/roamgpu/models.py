@@ -31,6 +31,7 @@ class JobStatus(StrEnum):
     PENDING = "PENDING"
     SYNCING = "SYNCING"
     RUNNING = "RUNNING"
+    CANCELLING = "CANCELLING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
@@ -117,6 +118,7 @@ class Job:
     created_at: float = 0.0
     started_at: float | None = None
     finished_at: float | None = None
+    cancel_force: bool = False
 
 
 @dataclass

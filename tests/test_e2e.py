@@ -61,5 +61,10 @@ def test_portable_e2e_submit_run_log_and_cancel(tmp_path: Path, monkeypatch, cap
     sleep_id = capsys.readouterr().out.split()[2]
     run_once(db, home=roam_home)
     assert gcancel.main([sleep_id]) == 0
+    for _ in range(20):
+        run_once(db, home=roam_home)
+        if db.get_job(sleep_id).status == JobStatus.CANCELLED:
+            break
+        time.sleep(0.1)
     assert db.get_job(sleep_id).status == JobStatus.CANCELLED
     assert gqueue.main(["--all"]) == 0

@@ -8,7 +8,7 @@ import sys
 from roamgpu.config import ensure_runtime_dirs
 from roamgpu.db import Database
 from roamgpu.models import JobStatus
-from roamgpu.transport import get_transport
+from roamgpu.monitor import poll_job
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,22 +28,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Job {job.job_id} is already {job.status.value}.")
         return 0
 
-    if job.worker_id and job.status in {JobStatus.RUNNING, JobStatus.SYNCING}:
-        worker = db.get_worker(job.worker_id)
-        if worker:
-            transport = get_transport(worker, home=base)
-            remote_dir = job.remote_job_dir or f"~/.roamgpu/jobs/{job.job_id}"
-            sig = "KILL" if args.force else "TERM"
-            transport.exec(
-                f"if [ -f {remote_dir}/pid ]; then "
-                f"PID=$(cat {remote_dir}/pid); "
-                f"kill -{sig} -- -$PID 2>/dev/null || kill -{sig} $PID 2>/dev/null || true; "
-                f"fi",
-                timeout=15,
-            )
-
-    db.update_job_state(job.job_id, JobStatus.CANCELLED, error_message="Cancelled by user")
-    print(f"Cancelled job {job.job_id}")
+    state = db.request_job_cancel(job.job_id, force=args.force)
+    if state == JobStatus.CANCELLING:
+        current = db.get_job(job.job_id)
+        worker = db.get_worker(current.worker_id) if current.worker_id else None
+        if worker and current.status == JobStatus.CANCELLING:
+            poll_job(db, worker, current, home=base)
+        state = db.get_job(job.job_id).status
+    if state == JobStatus.CANCELLING:
+        print(f"Cancellation requested for {job.job_id}; resources remain reserved until the worker confirms exit.")
+    else:
+        print(f"Job {job.job_id} is {state.value}.")
     return 0
 
 

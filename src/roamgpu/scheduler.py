@@ -18,7 +18,7 @@ RUN_JOB_SCRIPT_PATH = Path(__file__).resolve().parents[2] / "scripts" / "roamgpu
 
 
 def _gpu_is_eligible(gpu: WorkerGPU, job: Job) -> bool:
-    if not job.share_gpu and gpu.allocated_job_id is not None:
+    if not job.share_gpu and (gpu.allocated_job_id is not None or gpu.shared_job_ids):
         return False
     if job.req_vram_mb > 0 and gpu.vram_total_mb < job.req_vram_mb:
         return False
@@ -128,21 +128,23 @@ def _launch_job(db: Database, job: Job, worker: Worker, gpu_indices: list[int], 
         f"{shlex.quote(cuda_devs)} {shlex.quote(pre_b64)} {shlex.quote(cmd_b64)} "
         f"<<'ROAMGPU_RUN_EOF'\n{runner_script}\nROAMGPU_RUN_EOF"
     )
+    if not db.begin_job_launch(job.job_id, remote_job_dir):
+        return
     res = transport.exec(launch_cmd, timeout=30)
     if res.returncode != 0 or not res.stdout.strip():
         raise RuntimeError(f"Job launch failed: {res.stderr.strip() or res.stdout.strip()}")
 
     remote_pid = int(res.stdout.strip().splitlines()[-1])
-    started = db.update_job_state(
+    if not db.update_job_state(
         job.job_id,
         JobStatus.RUNNING,
         remote_pid=remote_pid,
         remote_job_dir=remote_job_dir,
         expected_status=JobStatus.SYNCING,
-    )
-    if not started:
-        # A cancellation can arrive between the last status check and remote launch.
-        transport.exec(f"kill -TERM -- -{remote_pid} 2>/dev/null || kill -TERM {remote_pid} 2>/dev/null || true", timeout=15)
+    ):
+        db.update_job_state(
+            job.job_id, JobStatus.CANCELLING, remote_pid=remote_pid, expected_status=JobStatus.CANCELLING,
+        )
 
 
 @dataclass
@@ -215,6 +217,11 @@ class JobDispatcher:
             future = self.pool.submit(_launch_job, self.db, job, queued.worker, queued.gpu_indices, dispatch)
             self.active[future] = (queued, dispatch)
         self.queue = waiting
+
+    def dispatching_job_ids(self) -> set[str]:
+        return {queued.job.job_id for queued in self.queue} | {
+            queued.job.job_id for queued, _ in self.active.values()
+        }
 
     def close(self) -> None:
         """Finish accepted dispatches before releasing the controller on shutdown."""
